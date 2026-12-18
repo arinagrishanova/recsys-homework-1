@@ -1,7 +1,7 @@
 from collections import Counter
 import random
 import numpy as np
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_matrix, diags
 from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.preprocessing import normalize
@@ -13,6 +13,28 @@ from scipy.linalg import solve
 SEED = 42
 M = 40
 ANCHORS = 8
+
+
+def item_pagerank(cooccurrence, neighbors=20, damping=.8, steps=8):
+    """Personalized PageRank on the item co-interaction graph."""
+    graph = cooccurrence.copy()
+    np.fill_diagonal(graph, 0)
+    k = min(neighbors, graph.shape[1])
+    cols = np.argsort(-graph, axis=1, kind="stable")[:, :k]
+    rows = np.repeat(np.arange(len(graph)), k)
+    weights = graph[np.arange(len(graph))[:, None], cols].ravel()
+    adjacency = csr_matrix((weights, (rows, cols.ravel())), shape=graph.shape)
+    adjacency.eliminate_zeros()
+    sums = np.asarray(adjacency.sum(axis=1)).ravel()
+    inv = np.divide(1., sums, out=np.zeros_like(sums), where=sums > 0)
+    adjacency = diags(inv) @ adjacency
+    restart = np.eye(len(graph), dtype=np.float32)
+    rank = restart.copy()
+    for _ in range(steps):
+        rank = (1 - damping) * restart + damping * (adjacency.T @ rank.T).T
+    np.fill_diagonal(rank, 0)
+    maximum = rank.max(axis=1, keepdims=True)
+    return np.divide(rank, maximum, out=np.zeros_like(rank), where=maximum > 0)
 
 
 def implicit_als(x, factors=16, iterations=8, alpha=20., reg=.1):
@@ -64,13 +86,14 @@ def build_index(splits, meta, min_positive=3):
     svd = TruncatedSVD(n_components=min(48, words.shape[0]-1, words.shape[1]-1), random_state=SEED)
     emb = normalize(svd.fit_transform(words)).astype('float32')
     semantic = emb @ emb.T
-    return ids, index, collab, lexical, semantic, counts
+    pagerank = item_pagerank(cooccurrence)
+    return ids, index, collab, lexical, semantic, counts, pagerank
 
 
-def make_lists(ids, collab, lexical, semantic, limit=M):
+def make_lists(ids, collab, lexical, semantic, pagerank, limit=M):
     lists = []
     for i in range(len(ids)):
-        score = .6 * collab[i] + .4 * np.maximum(semantic[i], 0)
+        score = .45 * collab[i] + .30 * np.maximum(semantic[i], 0) + .25 * pagerank[i]
         score[i] = -np.inf
         top = np.argsort(-score, kind='stable')[:limit]
         lists.append(top[score[top] > 0])
